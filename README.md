@@ -60,7 +60,7 @@ Branch `builds` dibangun ulang oleh GitHub Actions setiap ada push ke `main`, da
 | <img src="https://www.google.com/s2/favicons?domain=anichin.moe&sz=16" width="16" height="16"> Anichin | anichin.moe | Jalan (2026-11-22) | Donghua. Mengikuti domain cadangan (anichin.care). Mirror OK.ru, Streamruby, VidHide, Dailymotion, Rumble, Odysee, dan Dood. |
 | <img src="https://www.google.com/s2/favicons?domain=kuronime.sbs&sz=16" width="16" height="16"> Kuronime | kuronime.sbs | Jalan (2026-11-22) | Halaman episode dibuka di sebuah jendela: ketuk tombol putar sekali. Mengikuti domain cadangan (kuronime.net, tujuan kuronime.link). |
 | <img src="https://www.google.com/s2/favicons?domain=oploverz.ch&sz=16" width="16" height="16"> Oploverz | oploverz.ch | Jalan (2026-11-20) | Mirror Blogger dan Upbolt; Gofile tidak menghasilkan link. |
-| <img src="https://www.google.com/s2/favicons?domain=anime-indo.lol&sz=16" width="16" height="16"> AnimeIndo | anime-indo.lol | Belum dicek ulang | |
+| <img src="https://www.google.com/s2/favicons?domain=anime-indo.lol&sz=16" width="16" height="16"> AnimeIndo | anime-indo.lol | Jalan (2026-12-20) | Server CEPAT (HLS, sampai 1080p), B-TUBE (360p), dan GDRIVE untuk judul lama. Subtitle Indonesia menyatu di video. Server gdplayer.to belum didukung. |
 | <img src="https://www.google.com/s2/favicons?domain=animasuid.com&sz=16" width="16" height="16"> Animasu | animasuid.com | Belum dicek ulang | |
 | <img src="https://www.google.com/s2/favicons?domain=ca3d.site&sz=16" width="16" height="16"> CA3D | ca3d.site | Belum dicek ulang | |
 | <img src="https://www.google.com/s2/favicons?domain=donghive.vip&sz=16" width="16" height="16"> Donghub | donghive.vip | Belum dicek ulang | |
