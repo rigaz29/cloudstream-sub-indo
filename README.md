@@ -91,6 +91,7 @@ Plugin ini mengambil katalog (beranda, pencarian, detail, season, episode) dari 
 
 | Plugin | Situs | Status | Catatan |
 |---|---|---|---|
+| <img src="https://www.google.com/s2/favicons?domain=cinejoy.pk&sz=16" width="16" height="16"> Cinejoy | cinejoy.pk | Belum dicek di HP | Lewat WebView tersembunyi; server default (Light), HLS sampai 1080p. Subtitle dari OpenSubtitles. |
 | <img src="https://www.google.com/s2/favicons?domain=cinezo.st&sz=16" width="16" height="16"> Cinezo | cinezo.st | Jalan (2026-11-24) | Satu link per server yang aktif untuk judul itu (Jennifer 4K, Zendaya, Sadie (Hindi), ...). 4K untuk film baru. |
 | <img src="https://www.google.com/s2/favicons?domain=arrowtv.net&sz=16" width="16" height="16"> ArrowTV | arrowtv.net | Jalan (2026-11-24) | Server default Cinezo; 4K untuk film baru (pilih di menu Tracks pemutar). |
 | <img src="https://www.google.com/s2/favicons?domain=spacedom.live&sz=16" width="16" height="16"> Spacedom | spacedom.live | Jalan (2026-11-22) | Beberapa server per judul, sampai 4K. Ada pemeriksaan Cloudflare yang dilewati WebView dengan sendirinya. |
