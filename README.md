@@ -102,7 +102,7 @@ Plugin ini mengambil katalog (beranda, pencarian, detail, season, episode) dari 
 | Plugin | Situs | Status | Catatan |
 |---|---|---|---|
 | <img src="https://www.google.com/s2/favicons?domain=hanime.tv&sz=16" width="16" height="16"> Hanime | hanime.tv | Jalan (2026-11-20) | Tamu mendapat 720p. |
-| <img src="https://www.google.com/s2/favicons?domain=kurakura21.net&sz=16" width="16" height="16"> Kurakura21 | kurakura21.net | Belum dicek di HP | Server 1 (Byse) lewat WebView tersembunyi; verifikasi captcha dan proof-of-work dijalankan pemutarnya sendiri. Server 2 (Turbovio) dan Server 3 (F4Stream) langsung. Tanpa subtitle. |
+| <img src="https://www.google.com/s2/favicons?domain=kurakura21.net&sz=16" width="16" height="16"> Kurakura21 | kurakura21.net | Jalan (2026-12-21) | Server 1 (Byse) lewat WebView tersembunyi; verifikasi captcha dan proof-of-work dijalankan pemutarnya sendiri. Server 2 (Turbovio) dan Server 3 (F4Stream) langsung. Tanpa subtitle. |
 | <img src="https://www.google.com/s2/favicons?domain=nekopoi.care&sz=16" width="16" height="16"> Nekopoi | nekopoi.care | Jalan (2026-11-21) | Mirror Playmogo, Streampoi, dan Vidara. |
 
 ---
