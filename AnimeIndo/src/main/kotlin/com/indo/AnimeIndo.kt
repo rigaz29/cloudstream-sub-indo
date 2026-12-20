@@ -1,5 +1,6 @@
 package com.indo
 
+import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addAniListId
 import com.lagradost.cloudstream3.LoadResponse.Companion.addMalId
@@ -9,6 +10,8 @@ import com.lagradost.cloudstream3.utils.M3u8Helper
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicInteger
 
 class AnimeIndo : MainAPI() {
     override var mainUrl = "https://anime-indo.lol"
@@ -65,13 +68,13 @@ class AnimeIndo : MainAPI() {
 
                 val epNum = inner.selectFirst("span.eps")?.text()?.trim()?.toIntOrNull()
 
-                val animeUrl = episodeToAnimeUrl(href)
-
-                newAnimeSearchResponse(title, fixUrl(animeUrl), TvType.Anime) {
+                // Keep the episode URL: load() reads the anime page from its "Semua Episode" link, as
+                // some episode slugs are short forms of the anime's (chii-fuyo-episode-11).
+                episodeToAnimeUrl(href) to newAnimeSearchResponse(title, fixUrl(href), TvType.Anime) {
                     this.posterUrl = poster
                     addSub(epNum)
                 }
-            }.distinctBy { it.url }
+            }.distinctBy { it.first }.map { it.second }
         }
 
         return newHomePageResponse(request.name, home)
@@ -86,7 +89,7 @@ class AnimeIndo : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val document = app.get("$mainUrl/search.php?q=$query").document
+        val document = app.get("$mainUrl/search.php?q=${URLEncoder.encode(query, "UTF-8")}").document
         val fromTables = document.select("table.otable").mapNotNull { table ->
             val link = table.selectFirst("td.videsc a[href]")
                 ?: table.selectFirst("td.vithumb a[href]")
@@ -169,84 +172,58 @@ class AnimeIndo : MainAPI() {
     ): Boolean {
         val document = app.get(data).document
 
-        // Kumpulkan semua server URLs dari data-video attribute
-        // Struktur: <a class="server" data-video="URL">Nama Server</a>
-        val serverUrls = mutableListOf<String>()
+        // <a class="server" data-video="URL">B-TUBE</a>; the iframe holds the first one again.
+        val servers = document.select("a.server[data-video]")
+            .map { it.attr("data-video").trim() to it.text().trim() }
+            .toMutableList()
+        document.selectFirst("iframe#tontonin")?.attr("src")?.trim()?.let { servers.add(it to "Utama") }
 
-        // Default server dari iframe src
-        document.selectFirst("iframe#tontonin")?.attr("src")?.ifBlank { null }?.let {
-            serverUrls.add(it)
+        val found = AtomicInteger(0)
+        val count: (ExtractorLink) -> Unit = { found.incrementAndGet(); callback(it) }
+
+        servers.filter { it.first.isNotBlank() }.distinctBy { it.first }.amap { (src, label) ->
+            runCatching {
+                // /yup.php?url=<embed> only wraps another host's player.
+                val url = if (src.contains("yup.php?url=")) src.substringAfter("yup.php?url=") else fixUrl(src)
+                if (url.contains("xtwap.top/")) sitePlayer(url, label, count)
+                else loadExtractor(url.replace("://blogger.com/", "://www.blogger.com/"), "$mainUrl/", subtitleCallback, count)
+            }.onFailure { Log.d(TAG, "$label failed: $it") }
+        }
+        Log.d(TAG, "servers: ${servers.map { it.second }}, links: ${found.get()}")
+        return found.get() > 0
+    }
+
+    /**
+     * The site's own players on play.xtwap.top: btube3.php has an MP4 in a source tag, cepat2.php and
+     * hls.php set up JWPlayer with an HLS master. All of them answer 403 without the site as Referer.
+     */
+    private suspend fun sitePlayer(url: String, label: String, callback: (ExtractorLink) -> Unit) {
+        val response = app.get(url, referer = "$mainUrl/")
+        val hls = Regex("\"file\"\\s*:\\s*\"([^\"]+\\.m3u8[^\"]*)\"").find(response.text)?.groupValues?.get(1)
+        if (hls != null) {
+            val origin = Regex("^https?://[^/]+").find(url)?.value.orEmpty()
+            val master = if (hls.startsWith("/")) origin + hls else hls
+            M3u8Helper.generateM3u8(name, master, "$origin/", name = "$name $label").forEach(callback)
+            return
         }
 
-        // Server tambahan dari a.server[data-video]
-        document.select("a.server[data-video]").forEach { a ->
-            val url = a.attr("data-video").ifBlank { null } ?: return@forEach
-            if (!serverUrls.contains(url)) serverUrls.add(url)
+        val video = response.document.selectFirst("source[src], video[src]")?.attr("src")?.takeIf { it.startsWith("http") }
+        if (video == null) {
+            Log.d(TAG, "$label: no video (HTTP ${response.code})")
+            return
         }
-
-        // Load semua server
-        serverUrls.forEach { url ->
-            val fullUrl = if (url.startsWith("/")) "$mainUrl$url" else url
-            if (fullUrl.contains("btube3.php")) {
-                // Internal player (btube3.php) — ambil direct video URL dari <source> tag
-                try {
-                    val playerDoc = app.get(fullUrl).document
-                    val videoSrc = playerDoc.selectFirst("source[src]")?.attr("src")
-                        ?: playerDoc.selectFirst("video")?.attr("src")
-                    if (!videoSrc.isNullOrBlank()) {
-                        val itag = Regex("[?&]itag=(\\d+)").find(videoSrc)
-                            ?.groupValues?.getOrNull(1)?.toIntOrNull()
-                        val quality = when (itag) {
-                            18 -> Qualities.P360.value
-                            22 -> Qualities.P720.value
-                            37 -> Qualities.P1080.value
-                            59 -> Qualities.P480.value
-                            else -> Qualities.Unknown.value
-                        }
-                        callback(
-                            newExtractorLink(
-                                "AnimeIndo",
-                                "B-TUBE",
-                                videoSrc
-                            ) {
-                                this.quality = quality
-                                this.referer = "https://www.blogger.com/"
-                            }
-                        )
-                    }
-                } catch (_: Exception) {}
-            } else if (fullUrl.contains("xtwap.top")) {
-                // CEPAT server — parse JWPlayer source dan extract HLS qualities
-                try {
-                    val html = app.get(fullUrl).text
-                    val fileMatch = Regex("\"file\"\\s*:\\s*\"([^\"]+)\"").find(html)
-                    val filePath = fileMatch?.groupValues?.getOrNull(1)
-                    if (!filePath.isNullOrBlank()) {
-                        val masterUrl = if (filePath.startsWith("/")) "https://xtwap.top$filePath" else filePath
-                        val links = M3u8Helper.generateM3u8("AnimeIndo", masterUrl, fullUrl)
-                        if (links.isNotEmpty()) {
-                            links.forEach { callback(it) }
-                        } else {
-                            callback(newExtractorLink("AnimeIndo", "CEPAT", masterUrl, type = ExtractorLinkType.M3U8) {
-                                this.referer = fullUrl
-                            })
-                        }
-                    }
-                } catch (_: Exception) {}
-            } else {
-                // External servers (blogger.com, gdplayer.to, dll)
-                loadExtractor(fullUrl, data, subtitleCallback, callback)
+        callback(newExtractorLink(name, "$name $label", video, type = ExtractorLinkType.VIDEO) {
+            this.quality = when (Regex("[?&]itag=(\\d+)").find(video)?.groupValues?.get(1)) {
+                "18" -> Qualities.P360.value
+                "59" -> Qualities.P480.value
+                "22" -> Qualities.P720.value
+                "37" -> Qualities.P1080.value
+                else -> Qualities.Unknown.value
             }
-        }
+        })
+    }
 
-        // Download link dari .navi (biasanya GDrive)
-        document.select("div.navi a[href]").forEach { a ->
-            val href = a.attr("href").ifBlank { null } ?: return@forEach
-            if (href.startsWith("http") && !href.contains(mainUrl)) {
-                loadExtractor(href, data, subtitleCallback, callback)
-            }
-        }
-
-        return true
+    companion object {
+        private const val TAG = "AnimeIndo"
     }
 }
