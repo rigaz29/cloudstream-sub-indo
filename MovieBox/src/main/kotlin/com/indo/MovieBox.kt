@@ -1,6 +1,11 @@
 package com.indo
 
+import android.content.Context
 import android.util.Log
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -9,18 +14,33 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.SubtitleHelper
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.nicehttp.JsonAsString
-import java.net.URLEncoder
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
+import org.json.JSONTokener
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * MovieBox (officialmoviebox.com; themoviebox.org redirects there).
  *
  * The site reads its catalog from h5-api.aoneroom.com with a guest token that the API hands out in
- * the x-user header of its home call, and gets the streams from <site>/wefeed-h5api-bff/subject/play
- * with the watch page as Referer. This plugin makes the same calls with the same headers: MP4 (H.264)
- * links per resolution and a DASH (HEVC) link that needs the play answer's signCookie as X-MB-Token,
- * plus the subtitles from the caption call.
+ * the x-user header; this plugin makes the same calls for home, search, details and subtitles.
+ *
+ * The streams are left to the site's own player: its play call runs in an encrypted session
+ * (play/crypto/session, subject/play/v2) that belongs to the page. loadLinks opens the watch page in
+ * a hidden WebView, takes the MP4 the player loads, then picks the other resolutions in the player's
+ * quality menu and takes the URL each one loads. The CDN wants the site as Referer (429 without).
+ * If the player loads a DASH manifest instead, that becomes the link, with the X-MB-Token header the
+ * page sent for it.
  */
-class MovieBox : MainAPI() {
+class MovieBox(private val appContext: Context) : MainAPI() {
     override var mainUrl = "https://officialmoviebox.com"
     private val apiBase = "https://h5-api.aoneroom.com"
 
@@ -260,72 +280,173 @@ class MovieBox : MainAPI() {
             }
             .ifEmpty { listOf(mapOf<String, Any?>("subjectId" to subjectId, "lanName" to "Original")) }
 
-        var found = 0
-        val subtitleUrls = HashSet<String>()
-        for (dub in dubs) {
-            val dubId = dub["subjectId"]?.toString() ?: continue
-            val dubName = dub["lanName"]?.toString()?.takeIf { dubs.size > 1 }
-            val dubPath = dub["detailPath"]?.toString()?.ifBlank { null } ?: detailPath
-
-            for ((curSe, curEp) in listOf(se to ep) + (if (se == "0" && ep == "0") listOf("1" to "1") else listOf("0" to "0"))) {
-                val watchPage = "$mainUrl/movies/$dubPath?id=$dubId&type=/movie/detail&detailSe=$curSe&detailEp=$curEp&lang=en"
-                val playRaw = app.get(
-                    "$mainUrl/wefeed-h5api-bff/subject/play?subjectId=$dubId&se=$curSe&ep=$curEp&detailPath=$dubPath&streamSignType=1",
-                    headers = baseHeaders,
-                    referer = watchPage
-                ).text
-                val play = tryParseJson<Map<String, Any?>>(playRaw)?.get("data") as? Map<*, *> ?: continue
-                if (play["hasResource"] as? Boolean != true) continue
-                if (play["vipLocked"] == true || play["limited"] == true) {
-                    // VIP-only or limited on the site itself: leave it to the site.
-                    Log.d(TAG, "${dub["lanName"] ?: "original"} se=$curSe ep=$curEp is locked (vip=${play["vipLocked"]}, limited=${play["limited"]})")
-                    continue
+        // All versions at once, each in its own WebView; links go out as soon as they are known.
+        val results = coroutineScope {
+            dubs.take(MAX_VERSIONS).mapNotNull { dub ->
+                val dubId = dub["subjectId"]?.toString() ?: return@mapNotNull null
+                val dubName = dub["lanName"]?.toString()?.takeIf { dubs.size > 1 }
+                val dubPath = dub["detailPath"]?.toString()?.ifBlank { null } ?: detailPath
+                val seParam = if (se == "0") "" else se
+                val epParam = if (ep == "0") "" else ep
+                val watchPage = "$mainUrl/movies/$dubPath?id=$dubId&type=/movie/detail&detailSe=$seParam&detailEp=$epParam&lang=en"
+                async {
+                    val label = dub["lanName"]?.toString() ?: "Original"
+                    val result = runCatching { playOnSite(watchPage, label, dubName, callback) }
+                        .onFailure { Log.d(TAG, "$label failed: $it") }
+                        .getOrDefault(Played(0, null))
+                    Triple(dub["original"] == true, label, result)
                 }
+            }.awaitAll()
+        }
 
-                val mp4 = (play["streams"] as? List<*>)?.mapNotNull { it as? Map<*, *> }.orEmpty()
-                val dash = (play["dash"] as? List<*>)?.mapNotNull { it as? Map<*, *> }.orEmpty()
-                val hls = (play["hls"] as? List<*>)?.mapNotNull { it as? Map<*, *> }.orEmpty()
-                if (mp4.isEmpty() && dash.isEmpty() && hls.isEmpty()) continue
+        // Subtitles of one version only, the original first: the dubs carry the same languages again.
+        var subtitles = 0
+        for ((_, label, played) in results.sortedByDescending { it.first }) {
+            val captionUrl = played.captionUrl ?: continue
+            subtitles = addSubtitles(captionUrl, subtitleCallback)
+            Log.d(TAG, "$label: $subtitles subtitles")
+            if (subtitles > 0) break
+        }
+        val found = results.sumOf { it.third.links }
+        Log.d(TAG, "links: $found, subtitles: $subtitles")
+        return found > 0
+    }
 
-                suspend fun emit(item: Map<*, *>, kind: String, type: ExtractorLinkType?) {
-                    val url = item["url"]?.toString()?.takeIf { it.startsWith("http") } ?: return
-                    val heights = item["resolutions"]?.toString().orEmpty().split(',').mapNotNull { it.trim().toIntOrNull() }
-                    val height = heights.maxOrNull()
-                    val codec = item["codecName"]?.toString()?.uppercase()?.ifBlank { null }
-                    val label = listOfNotNull(dubName, kind, codec, height?.let { "${it}p" }).joinToString(" ")
-                    val headers = mutableMapOf("User-Agent" to USER_AGENT)
-                    item["signCookie"]?.toString()?.takeIf { it.isNotBlank() }?.let { headers["X-MB-Token"] = it }
-                    found++
-                    callback(newExtractorLink(name, "$name $label", url, type = type) {
-                        this.referer = watchPage
-                        this.headers = headers
-                        this.quality = height ?: Qualities.Unknown.value
-                    })
-                }
-                mp4.forEach { emit(it, "MP4", ExtractorLinkType.VIDEO) }
-                dash.forEach { emit(it, "DASH", ExtractorLinkType.DASH) }
-                hls.forEach { emit(it, "HLS", ExtractorLinkType.M3U8) }
+    private class Played(val links: Int, val captionUrl: String?)
 
-                // Subtitles of the first stream that has an id (the same files for every quality), from
-                // the first version that has any: the dubs carry the same languages again.
-                val captionSource = (dash.map { "DASH" to it } + mp4.map { "MP4" to it }).firstOrNull { it.second["id"] != null }
-                if (captionSource != null && subtitleUrls.isEmpty()) {
-                    val (format, item) = captionSource
-                    val capRaw = apiGet("/wefeed-h5api-bff/subject/caption?format=$format&id=${item["id"]}&subjectId=$dubId&detailPath=$dubPath")
-                    val captions = ((tryParseJson<Map<String, Any?>>(capRaw)?.get("data") as? Map<*, *>)?.get("captions") as? List<*>)
-                        ?.mapNotNull { it as? Map<*, *> }.orEmpty()
-                    captions.forEach { cap ->
-                        val capUrl = cap["url"]?.toString()?.takeIf { it.isNotBlank() } ?: return@forEach
-                        if (!subtitleUrls.add(capUrl)) return@forEach
-                        subtitleCallback(newSubtitleFile(languageName(cap["lan"]?.toString(), cap["lanName"]?.toString()), capUrl))
+    private class Manifest(val url: String, val token: String?)
+
+    /** Plays [watchPage] in a hidden WebView and emits one link per resolution in the player's menu. */
+    private suspend fun playOnSite(
+        watchPage: String,
+        label: String,
+        dubName: String?,
+        callback: (ExtractorLink) -> Unit
+    ): Played {
+        val caption = AtomicReference<String?>(null)
+        val manifest = AtomicReference<Manifest?>(null)
+        var webView: WebView? = null
+        var links = 0
+        val startedAt = System.currentTimeMillis()
+
+        suspend fun evalString(js: String): String? {
+            val result = CompletableDeferred<String?>()
+            withContext(Dispatchers.Main) {
+                webView?.evaluateJavascript(js) { raw -> result.complete(runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull()) }
+                    ?: result.complete(null)
+            }
+            return withTimeoutOrNull(EVAL_TIMEOUT_MS) { result.await() }
+        }
+
+        suspend fun state(): PlayerState {
+            val json = runCatching { JSONObject(evalString(STATE_JS) ?: "{}") }.getOrDefault(JSONObject())
+            val items = json.optJSONArray("items")
+            return PlayerState(
+                json.optString("src"),
+                json.optString("current"),
+                (0 until (items?.length() ?: 0)).map { items!!.getString(it) }
+            )
+        }
+
+        try {
+            val userAgent = withContext(Dispatchers.Main) {
+                val view = WebView(appContext)
+                webView = view
+                view.settings.javaScriptEnabled = true
+                view.settings.domStorageEnabled = true
+                view.settings.mediaPlaybackRequiresUserGesture = false
+                view.layout(0, 0, 1080, 1920)
+                view.webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(v: WebView, request: WebResourceRequest): WebResourceResponse? {
+                        val url = request.url.toString()
+                        // Only the GETs: the CORS preflight (OPTIONS) comes first and has no token.
+                        if (request.method != "GET") return null
+                        if (url.contains("/subject/caption?")) caption.compareAndSet(null, url)
+                        if (request.url.path?.endsWith(".mpd") == true) {
+                            val token = request.requestHeaders?.entries?.firstOrNull { it.key.equals("X-MB-Token", true) }?.value
+                            manifest.compareAndSet(null, Manifest(url, token))
+                        }
+                        return null
                     }
                 }
-                Log.d(TAG, "${dub["lanName"] ?: "original"} se=$curSe ep=$curEp: ${mp4.size} mp4, ${dash.size} dash, ${hls.size} hls")
-                break
+                view.loadUrl(watchPage)
+                view.settings.userAgentString
+            }
+
+            suspend fun emit(url: String, kind: String, height: Int?, type: ExtractorLinkType, extra: Map<String, String> = emptyMap()) {
+                links++
+                val text = listOfNotNull(name, dubName, kind, height?.let { "${it}p" }).joinToString(" ")
+                callback(newExtractorLink(name, text, url, type = type) {
+                    this.referer = "$mainUrl/"
+                    this.headers = mapOf("User-Agent" to userAgent) + extra
+                    this.quality = height ?: Qualities.Unknown.value
+                })
+            }
+
+            // The player starts by itself at one of the resolutions.
+            var now = state()
+            while (!now.src.startsWith("http") && manifest.get() == null) {
+                if (System.currentTimeMillis() - startedAt > START_WAIT_MS) {
+                    Log.d(TAG, "$label: the player loaded no video")
+                    return Played(0, caption.get())
+                }
+                delay(POLL_MS)
+                now = state()
+            }
+            manifest.get()?.let {
+                // .../dash/<subject>_<season>_<episode>_1080_h265_188/index_web.mpd
+                val height = Regex("_(\\d{3,4})_h26\\d").find(it.url)?.groupValues?.get(1)?.toIntOrNull()
+                emit(it.url, "DASH", height, ExtractorLinkType.DASH, it.token?.let { t -> mapOf("X-MB-Token" to t) }.orEmpty())
+            }
+
+            if (now.src.startsWith("http")) {
+                // The menu shows up just after the video.
+                val menuUntil = System.currentTimeMillis() + MENU_WAIT_MS
+                while (now.items.isEmpty() && System.currentTimeMillis() < menuUntil) {
+                    delay(POLL_MS)
+                    now = state()
+                }
+                val taken = hashSetOf(now.src)
+                emit(now.src, "MP4", heightOf(now.current), ExtractorLinkType.VIDEO)
+                for (item in now.items.filter { it != now.current }) {
+                    evalString(PICK_JS.replace("__NAME__", JSONObject.quote(item)))
+                    val until = System.currentTimeMillis() + PICK_WAIT_MS
+                    var src = ""
+                    while (System.currentTimeMillis() < until) {
+                        src = state().src
+                        if (src.startsWith("http") && src !in taken) break
+                        delay(POLL_MS)
+                    }
+                    if (src.startsWith("http") && taken.add(src)) emit(src, "MP4", heightOf(item), ExtractorLinkType.VIDEO)
+                    else Log.d(TAG, "$label: $item gave no new video")
+                }
+            }
+            Log.d(TAG, "$label: $links links of ${now.items} in ${System.currentTimeMillis() - startedAt} ms")
+            return Played(links, caption.get())
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main) {
+                webView?.stopLoading()
+                webView?.destroy()
+                webView = null
             }
         }
-        Log.d(TAG, "links: $found, subtitles: ${subtitleUrls.size}")
-        return found > 0
+    }
+
+    private class PlayerState(val src: String, val current: String, val items: List<String>)
+
+    private fun heightOf(label: String): Int? = Regex("\\d{3,4}").find(label)?.value?.toIntOrNull()
+
+    /** The subtitles behind the caption call the page made, asked again with the guest token. */
+    private suspend fun addSubtitles(captionUrl: String, subtitleCallback: (SubtitleFile) -> Unit): Int {
+        val raw = apiGet(captionUrl.removePrefix(apiBase))
+        val captions = ((tryParseJson<Map<String, Any?>>(raw)?.get("data") as? Map<*, *>)?.get("captions") as? List<*>)
+            ?.mapNotNull { it as? Map<*, *> }.orEmpty()
+        val urls = HashSet<String>()
+        captions.forEach { cap ->
+            val url = cap["url"]?.toString()?.takeIf { it.isNotBlank() } ?: return@forEach
+            if (urls.add(url)) subtitleCallback(newSubtitleFile(languageName(cap["lan"]?.toString(), cap["lanName"]?.toString()), url))
+        }
+        return urls.size
     }
 
     /** "in_id" -> Indonesian, "en" -> English, ...; falls back to the site's own (native) name. */
@@ -340,5 +461,31 @@ class MovieBox : MainAPI() {
     companion object {
         private const val TAG = "MovieBox"
         private const val MAX_SEARCH_PAGES = 10
+        private const val MAX_VERSIONS = 3
+        private const val START_WAIT_MS = 30_000L
+        private const val MENU_WAIT_MS = 4_000L
+        private const val PICK_WAIT_MS = 4_000L
+        private const val EVAL_TIMEOUT_MS = 5_000L
+        private const val POLL_MS = 250L
+
+        // Mutes the hidden player and reads its video URL and quality menu (Artplayer).
+        private const val STATE_JS = """(function () {
+            document.querySelectorAll('video, audio').forEach(function (m) { m.muted = true; });
+            var v = document.querySelector('.art-video-player video') || document.querySelector('video');
+            var items = Array.from(document.querySelectorAll('.art-control-quality .art-selector-item'));
+            var current = items.find(function (e) { return e.classList.contains('art-current'); });
+            return JSON.stringify({
+                src: v ? (v.src || v.currentSrc || '') : '',
+                current: current ? current.textContent.trim() : '',
+                items: items.map(function (e) { return e.textContent.trim(); })
+            });
+        })()"""
+
+        private const val PICK_JS = """(function () {
+            var e = Array.from(document.querySelectorAll('.art-control-quality .art-selector-item'))
+                .find(function (x) { return x.textContent.trim() === __NAME__; });
+            if (e) e.click();
+            return e ? 'ok' : 'missing';
+        })()"""
     }
 }

@@ -7,6 +7,6 @@ import com.lagradost.cloudstream3.plugins.Plugin
 @CloudstreamPlugin
 class MovieBoxPlugin : Plugin() {
     override fun load(context: Context) {
-        registerMainAPI(MovieBox())
+        registerMainAPI(MovieBox(context.applicationContext))
     }
 }
