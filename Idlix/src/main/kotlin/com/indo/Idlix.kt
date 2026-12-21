@@ -497,8 +497,11 @@ class Idlix : MainAPI() {
             val playInfo = JSONObject(playInfoResp.text)
             val gateToken = playInfo.optString("gateToken", "")
             if (gateToken.isBlank()) return false
-            // A Turnstile-gated claim always fails here; let the WebView path handle it right away.
-            if (playInfo.has("verification")) return false
+            // Guests need a Cloudflare Turnstile token on the session claim. Solve the widget in a
+            // short hidden WebView, then claim, redeem and refresh here through the API.
+            if (playInfo.has("verification")) {
+                return tryLoadGatedWithWebView(pageUrl, subtitleCallback, callback)
+            }
 
             val kind = playInfo.optString("kind", "")
             if (kind == "gate") {
@@ -510,105 +513,8 @@ class Idlix : MainAPI() {
                 }
             }
 
-            var claimJson = postClaim(gateToken, pageUrl)
-
-            var retries = 0
-            while (claimJson.optString("kind") == "pending" && retries < 3) {
-                val remainingMs = claimJson.optLong("remainingMs", 1000L)
-                delay(minOf(maxOf(500L, remainingMs + 200L), 3000L))
-                claimJson = postClaim(gateToken, pageUrl)
-                retries++
-            }
-
-            val rawRedeemUrl = claimJson.optString("redeemUrl", "")
-            val claim = claimJson.optString("claim", "")
-            val initialMaster = claimJson.optString("initialMasterUrl", "")
-
-            var streamUrl: String? = null
-            var subtitles: List<Pair<String, String>> = emptyList()
-
-            if (claim.isNotBlank()) {
-                val fullRedeemUrl = when {
-                    rawRedeemUrl.startsWith("http") -> rawRedeemUrl
-                    rawRedeemUrl.isNotBlank() -> "$mainUrl" + (if (rawRedeemUrl.startsWith("/api")) "" else "/api") + rawRedeemUrl
-                    else -> "$mainUrl/api/watch/session/redeem"
-                }
-
-                val redeemPayload = JSONObject().put("claim", claim).put("mode", "browser").toString()
-
-                try {
-                    val redeemResp = app.post(
-                        fullRedeemUrl,
-                        headers = mapOf(
-                            "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
-                            "Origin" to mainUrl,
-                            "Referer" to "$mainUrl/",
-                            "Content-Type" to "application/json"
-                        ),
-                        json = JsonAsString(redeemPayload),
-                        interceptor = cfKiller
-                    )
-                    val redeemJson = JSONObject(redeemResp.text)
-                    streamUrl = redeemJson.optString("url", "").ifBlank { null }
-                    val subsArray = redeemJson.optJSONArray("subtitles")
-                    if (subsArray != null) {
-                        subtitles = (0 until subsArray.length()).mapNotNull { i ->
-                            val sub = subsArray.optJSONObject(i) ?: return@mapNotNull null
-                            val lang = sub.optString("label").ifBlank { sub.optString("lang", "") }
-                            val path = sub.optString("path", "")
-                            if (lang.isNotBlank() && path.isNotBlank()) Pair(lang, path) else null
-                        }
-                    }
-                } catch (_: Exception) {}
-
-                if (streamUrl == null && !fullRedeemUrl.contains("majorplay.net")) {
-                    try {
-                        val pentosResp = app.post(
-                            "https://e2e.majorplay.net/api/play",
-                            headers = mapOf(
-                                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
-                                "Origin" to mainUrl,
-                                "Referer" to "$mainUrl/",
-                                "Content-Type" to "application/json"
-                            ),
-                            json = JsonAsString(redeemPayload)
-                        )
-                        val pentosJson = JSONObject(pentosResp.text)
-                        streamUrl = pentosJson.optString("url", "").ifBlank { null }
-                        val subsArray = pentosJson.optJSONArray("subtitles")
-                        if (subsArray != null && subtitles.isEmpty()) {
-                            subtitles = (0 until subsArray.length()).mapNotNull { i ->
-                                val sub = subsArray.optJSONObject(i) ?: return@mapNotNull null
-                                val lang = sub.optString("label").ifBlank { sub.optString("lang", "") }
-                                val path = sub.optString("path", "")
-                                if (lang.isNotBlank() && path.isNotBlank()) Pair(lang, path) else null
-                            }
-                        }
-                    } catch (_: Exception) {}
-                }
-
-                if (streamUrl == null && initialMaster.isNotBlank()) {
-                    streamUrl = initialMaster
-                }
-
-                if (streamUrl != null) {
-                    subtitles.forEach { (lang, path) ->
-                        val subUrl = if (path.startsWith("http")) path else fixUrl(path)
-                        subtitleCallback(newSubtitleFile(lang, subUrl))
-                    }
-                    val maxHeight = claimJson.optInt("maxHeight", 720)
-                    registerSession(streamUrl, claimJson, apiHeaders["User-Agent"], null)
-                    emitStream(streamUrl, maxHeight, apiHeaders["User-Agent"], callback)
-                    return true
-                }
-            }
-
-            if (initialMaster.isNotBlank()) {
-                val maxHeight = claimJson.optInt("maxHeight", 720)
-                registerSession(initialMaster, claimJson, apiHeaders["User-Agent"], null)
-                emitStream(initialMaster, maxHeight, apiHeaders["User-Agent"], callback)
-                return true
-            }
+            val claimJson = claimWithRetries(gateToken, pageUrl)
+            return emitClaim(claimJson, pageUrl, apiHeaders["User-Agent"], null, subtitleCallback, callback)
         } catch (_: Exception) {
             return false
         }
@@ -617,6 +523,8 @@ class Idlix : MainAPI() {
     }
 
     /**
+     * Fallback full-player WebView path, used when the hybrid path above does not produce a stream.
+     *
      * Guest playback now needs a Cloudflare Turnstile token on the session claim, which only the
      * site's own player can obtain. Load the real page in a WebView, start the player, wait out the
      * preroll, and capture the master playlist it requests. The master is served as
@@ -710,18 +618,228 @@ class Idlix : MainAPI() {
         }
     }
 
-    private suspend fun postClaim(gateToken: String, pageUrl: String): JSONObject {
+    private suspend fun postClaim(
+        gateToken: String,
+        pageUrl: String,
+        verificationToken: String? = null,
+        cookie: String? = null
+    ): JSONObject {
+        val payload = JSONObject().put("gateToken", gateToken)
+        if (!verificationToken.isNullOrBlank()) payload.put("verificationToken", verificationToken)
+        val headers = apiHeaders + mapOf(
+            "Origin" to mainUrl,
+            "Referer" to "$pageUrl/",
+            "Content-Type" to "application/json"
+        ) + (if (!cookie.isNullOrBlank()) mapOf("Cookie" to cookie) else emptyMap())
         val claimResp = app.post(
             "$mainUrl/api/watch/session/claim",
-            headers = apiHeaders + mapOf(
-                "Origin" to mainUrl,
-                "Referer" to "$pageUrl/",
-                "Content-Type" to "application/json"
-            ),
-            json = JsonAsString("""{"gateToken":"$gateToken"}"""),
+            headers = headers,
+            json = JsonAsString(payload.toString()),
             interceptor = cfKiller
         )
         return JSONObject(claimResp.text)
+    }
+
+    private suspend fun claimWithRetries(
+        gateToken: String,
+        pageUrl: String,
+        verificationToken: String? = null,
+        cookie: String? = null
+    ): JSONObject {
+        var claimJson = postClaim(gateToken, pageUrl, verificationToken, cookie)
+        var retries = 0
+        while (claimJson.optString("kind") == "pending" && retries < 3) {
+            val remainingMs = claimJson.optLong("remainingMs", 1000L)
+            delay(minOf(maxOf(500L, remainingMs + 200L), 3000L))
+            claimJson = postClaim(gateToken, pageUrl, verificationToken, cookie)
+            retries++
+        }
+        return claimJson
+    }
+
+    private fun parseSubtitles(subsArray: JSONArray): List<Pair<String, String>> {
+        return (0 until subsArray.length()).mapNotNull { i ->
+            val sub = subsArray.optJSONObject(i) ?: return@mapNotNull null
+            val lang = sub.optString("label").ifBlank { sub.optString("lang", "") }
+            val path = sub.optString("path", "")
+            if (lang.isNotBlank() && path.isNotBlank()) Pair(lang, path) else null
+        }
+    }
+
+    private suspend fun emitClaim(
+        claimJson: JSONObject,
+        pageUrl: String,
+        userAgent: String?,
+        cookie: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val rawRedeemUrl = claimJson.optString("redeemUrl", "")
+        val claim = claimJson.optString("claim", "")
+        val initialMaster = claimJson.optString("initialMasterUrl", "")
+        val ua = userAgent?.takeIf { it.isNotBlank() } ?: apiHeaders.getValue("User-Agent")
+        var streamUrl: String? = null
+        var subtitles: List<Pair<String, String>> = emptyList()
+
+        if (claim.isNotBlank()) {
+            val fullRedeemUrl = when {
+                rawRedeemUrl.startsWith("http") -> rawRedeemUrl
+                rawRedeemUrl.isNotBlank() -> "$mainUrl" + (if (rawRedeemUrl.startsWith("/api")) "" else "/api") + rawRedeemUrl
+                else -> "$mainUrl/api/watch/session/redeem"
+            }
+            val redeemPayload = JSONObject().put("claim", claim).put("mode", "browser").toString()
+            val sameOrigin = !rawRedeemUrl.startsWith("http")
+            val redeemHeaders = mutableMapOf(
+                "User-Agent" to ua,
+                "Origin" to mainUrl,
+                "Referer" to "$mainUrl/",
+                "Content-Type" to "application/json"
+            )
+            if (sameOrigin && !cookie.isNullOrBlank()) redeemHeaders["Cookie"] = cookie
+
+            try {
+                val redeemResp = app.post(
+                    fullRedeemUrl,
+                    headers = redeemHeaders,
+                    json = JsonAsString(redeemPayload),
+                    interceptor = cfKiller
+                )
+                val redeemJson = JSONObject(redeemResp.text)
+                streamUrl = redeemJson.optString("url", "").ifBlank { null }
+                redeemJson.optJSONArray("subtitles")?.let { subtitles = parseSubtitles(it) }
+            } catch (_: Exception) {}
+
+            if (streamUrl == null && !fullRedeemUrl.contains("majorplay.net")) {
+                try {
+                    val pentosHeaders = mapOf(
+                        "User-Agent" to ua,
+                        "Origin" to mainUrl,
+                        "Referer" to "$mainUrl/",
+                        "Content-Type" to "application/json"
+                    )
+                    val pentosResp = app.post(
+                        "https://e2e.majorplay.net/api/play",
+                        headers = pentosHeaders,
+                        json = JsonAsString(redeemPayload)
+                    )
+                    val pentosJson = JSONObject(pentosResp.text)
+                    streamUrl = pentosJson.optString("url", "").ifBlank { null }
+                    val subsArray = pentosJson.optJSONArray("subtitles")
+                    if (subsArray != null && subtitles.isEmpty()) subtitles = parseSubtitles(subsArray)
+                } catch (_: Exception) {}
+            }
+
+            if (streamUrl == null && initialMaster.isNotBlank()) streamUrl = initialMaster
+
+            if (streamUrl != null) {
+                subtitles.forEach { (lang, path) ->
+                    val subUrl = if (path.startsWith("http")) path else fixUrl(path)
+                    subtitleCallback(newSubtitleFile(lang, subUrl))
+                }
+                val maxHeight = claimJson.optInt("maxHeight", 720)
+                registerSession(streamUrl, claimJson, ua, cookie)
+                emitStream(streamUrl, maxHeight, ua, callback)
+                return true
+            }
+        }
+
+        if (initialMaster.isNotBlank()) {
+            val maxHeight = claimJson.optInt("maxHeight", 720)
+            registerSession(initialMaster, claimJson, ua, cookie)
+            emitStream(initialMaster, maxHeight, ua, callback)
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Hybrid guest playback: a hidden WebView only solves the Cloudflare Turnstile widget opened by
+     * the site's player, then hands the solved token and the page's play-info back through a local
+     * request. The gate wait, session claim, redeem (stream + subtitles) and token refresh then run
+     * through the API in Kotlin, without waiting for the page's player/preroll to do them.
+     */
+    private suspend fun tryLoadGatedWithWebView(
+        pageUrl: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val signal = getTurnstileSignal(pageUrl) ?: return false
+        val token = signal.optString("token").trim().takeIf { it.isNotBlank() } ?: return false
+        val playInfo = signal.optJSONObject("playInfo") ?: return false
+        val gateToken = playInfo.optString("gateToken").trim()
+        if (gateToken.isBlank()) return false
+
+        if (playInfo.optString("kind") == "gate") {
+            val unlockAt = playInfo.optLong("unlockAt", 0L)
+            val serverNow = playInfo.optLong("serverNow", 0L)
+            val capturedAt = signal.optLong("playInfoAt", 0L)
+            val elapsed = if (capturedAt > 0) maxOf(0L, System.currentTimeMillis() - capturedAt) else 0L
+            val waitMs = maxOf(0L, unlockAt - serverNow - elapsed)
+            if (waitMs in 1L..20_000L) {
+                Log.d(TAG, "gate wait ${waitMs}ms before claim")
+                delay(waitMs + 300L)
+            }
+        }
+
+        val cookie = runCatching { CookieManager.getInstance().getCookie(mainUrl) }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: runCatching { CookieManager.getInstance().getCookie(pageUrl) }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+        val claimJson = try {
+            claimWithRetries(gateToken, pageUrl, token, cookie)
+        } catch (e: Exception) {
+            Log.d(TAG, "api claim failed: $e")
+            return false
+        }
+        val ok = emitClaim(claimJson, pageUrl, apiHeaders["User-Agent"], cookie, subtitleCallback, callback)
+        Log.d(TAG, if (ok) "api stream emitted after turnstile" else "api claim gave no stream (${claimJson.optString("kind")})")
+        return ok
+    }
+
+    private suspend fun getTurnstileSignal(pageUrl: String): JSONObject? {
+        val signalRef = AtomicReference<JSONObject?>(null)
+        var lastStatus = ""
+        return try {
+            Log.d(TAG, "turnstile webview start: $pageUrl")
+            val resolver = WebViewResolver(
+                interceptUrl = TURNSTILE_SIGNAL_REGEX,
+                additionalUrls = listOf(TRACE_URL_REGEX),
+                userAgent = null,
+                useOkhttp = false,
+                script = TURNSTILE_JS,
+                scriptCallback = { status ->
+                    if (status != lastStatus) {
+                        lastStatus = status
+                        Log.d(TAG, "turnstile state: $status")
+                    }
+                },
+                timeout = TURNSTILE_TIMEOUT_MS
+            )
+            val (request, _) = resolver.resolveUsingWebView(
+                url = pageUrl,
+                referer = "$mainUrl/",
+                headers = emptyMap(),
+                method = "GET"
+            ) { req ->
+                if (req.url.encodedPath == TURNSTILE_SIGNAL_PATH) {
+                    val json = req.url.queryParameter("d")?.let { runCatching { JSONObject(it) }.getOrNull() }
+                    if (json != null) signalRef.set(json)
+                    val ok = json != null && !json.optString("token").isNullOrBlank()
+                    Log.d(TAG, "turnstile signal: ${if (ok) "token ${json.optString("token").length} chars" else "incomplete"}")
+                    ok
+                } else {
+                    Log.d(TAG, "turnstile request: ${req.method} ${req.url.host}${req.url.encodedPath}")
+                    false
+                }
+            }
+            signalRef.get() ?: request?.url?.queryParameter("d")
+                ?.let { runCatching { JSONObject(it) }.getOrNull() }
+        } catch (e: Exception) {
+            Log.d(TAG, "turnstile webview failed: $e")
+            null
+        }.also { signal ->
+            if (signal == null) Log.d(TAG, "turnstile gave no token, last state: $lastStatus")
+        }
     }
 
     private suspend fun emitStream(
@@ -972,6 +1090,159 @@ class Idlix : MainAPI() {
 
         // Requests logged while the WebView runs, to see how far the player got.
         private val TRACE_URL_REGEX = Regex("""/api/watch/|majorplay\.net/|challenges\.cloudflare\.com/""")
+
+        // Hybrid path: the short WebView only solves Turnstile and hands back this local request.
+        private const val TURNSTILE_SIGNAL_PATH = "/__cs_turnstile.png"
+        private val TURNSTILE_SIGNAL_REGEX = Regex("""/__cs_turnstile\.png\?""")
+        private const val TURNSTILE_TIMEOUT_MS = 20_000L
+
+        // Injected script for the hybrid path: same CSS/width fixes and hero play click as the full
+        // player script, but only wraps the play-info fetch and the Turnstile render callback. Once
+        // both the play-info response and the solved token are known it sends them to
+        // TURNSTILE_SIGNAL_PATH, so the WebView can close before the site's player claims/redeems.
+        private const val TURNSTILE_JS = """
+            (function () {
+                var S = window.__csIdlixTkSession;
+                if (!S) {
+                    S = { token: null, playInfo: null, playInfoAt: 0, sent: false };
+                    window.__csIdlixTkSession = S;
+                }
+                function maybeSend() {
+                    if (!S.token || !S.playInfo || S.sent) return;
+                    S.sent = true;
+                    var payload = JSON.stringify({ token: S.token, playInfo: S.playInfo, playInfoAt: S.playInfoAt });
+                    new Image().src = location.origin + '/__cs_turnstile.png?d=' + encodeURIComponent(payload);
+                }
+                if (!window.__csIdlixTkCss) {
+                    window.__csIdlixTkCss = true;
+                    window.addEventListener('error', function (e) {
+                        var t = e.target;
+                        if (t && t.tagName === 'LINK' && /\/_next\/static\/.+\.css/.test(t.href || '')) {
+                            e.stopImmediatePropagation();
+                            setTimeout(function () { t.dispatchEvent(new Event('load')); }, 0);
+                        }
+                    }, true);
+                }
+                var root = document.head || document.documentElement;
+                if (root && !document.getElementById('__csIdlixStyle')) {
+                    var st = document.createElement('style');
+                    st.id = '__csIdlixStyle';
+                    st.textContent = '.turnstile-probe,.turnstile-widget,.turnstile-widget__host'
+                        + '{display:block!important;width:320px!important;min-height:80px!important}'
+                        + 'html body>div.turnstile-probe:not(#__cs_none){display:block!important}';
+                    root.appendChild(st);
+                }
+                if (!window.__csIdlixTkFetch && window.fetch) {
+                    window.__csIdlixTkFetch = true;
+                    var origFetch = window.fetch;
+                    window.fetch = function (input) {
+                        var url = typeof input === 'string' ? input : (input && input.url) || String(input);
+                        var p = origFetch.apply(this, arguments);
+                        if (!/\/api\/watch\/play-info\//.test(url)) return p;
+                        return p.then(function (res) {
+                            return res.clone().json().then(function (j) {
+                                if (j && typeof j === 'object') {
+                                    S.playInfo = {
+                                        gateToken: j.gateToken,
+                                        kind: j.kind,
+                                        unlockAt: j.unlockAt,
+                                        serverNow: j.serverNow,
+                                        maxHeight: j.maxHeight
+                                    };
+                                    S.playInfoAt = Date.now();
+                                    maybeSend();
+                                }
+                                return res;
+                            }, function () { return res; });
+                        });
+                    };
+                }
+                if (!window.__csIdlixTkRenderHook) {
+                    window.__csIdlixTkRenderHook = true;
+                    window.__csIdlixTkReport = function (token) {
+                        if (!token) return;
+                        S.token = token;
+                        maybeSend();
+                    };
+                    var wrapApi = function (api) {
+                        if (!api || window.__csIdlixTkWrappedApi === api) return api;
+                        window.__csIdlixTkWrappedApi = api;
+                        try {
+                            var origRender = api.render;
+                            if (typeof origRender === 'function') {
+                                api.render = function (container, opts) {
+                                    try {
+                                        if (opts && typeof opts.callback === 'function') {
+                                            var origCb = opts.callback;
+                                            var copy = {};
+                                            for (var k in opts) copy[k] = opts[k];
+                                            copy.callback = function (token) {
+                                                try { window.__csIdlixTkReport(token); } catch (e) {}
+                                                return origCb.apply(this, arguments);
+                                            };
+                                            opts = copy;
+                                        }
+                                    } catch (e) {}
+                                    return origRender.call(api, container, opts);
+                                };
+                            }
+                        } catch (e) {}
+                        return api;
+                    };
+                    var wrapGlobal = function () {
+                        if (window.turnstile) wrapApi(window.turnstile);
+                    };
+                    wrapGlobal();
+                    if (!window.__csIdlixTkAppendHook && window.Node && Node.prototype && Node.prototype.appendChild) {
+                        window.__csIdlixTkAppendHook = true;
+                        var origAppend = Node.prototype.appendChild;
+                        Node.prototype.appendChild = function (node) {
+                            try {
+                                if (node && node.tagName === 'SCRIPT' && /\/turnstile\/v0\/api\.js/.test(node.src || '')) {
+                                    if (!node.__csIdlixTkHooked) {
+                                        node.__csIdlixTkHooked = true;
+                                        node.addEventListener('load', function () { wrapGlobal(); }, true);
+                                    }
+                                }
+                            } catch (e) {}
+                            return origAppend.apply(this, arguments);
+                        };
+                    }
+                    setInterval(wrapGlobal, 100);
+                }
+                function state() {
+                    var s = [];
+                    if (S.playInfo) s.push('play-info');
+                    if (S.token) s.push('token');
+                    if (document.querySelector('button.group.cursor-pointer.z-10')) s.push('play-button');
+                    var w = document.querySelector('.turnstile-widget');
+                    if (w) s.push('turnstile w=' + w.clientWidth + ' rendered=' + (w.dataset.rendered || '-') + ' size=' + (w.dataset.size || '-'));
+                    if (document.querySelector('.turnstile-probe')) s.push('probe');
+                    if (document.querySelector('.player-status__check')) s.push('turnstile-interactive');
+                    var pill = document.querySelector('.player-pill--status');
+                    if (pill) s.push('status: ' + (pill.innerText || '').trim().slice(0, 80));
+                    return s.join(', ') || 'waiting';
+                }
+                if (!window.__csIdlixTkAuto) {
+                    window.__csIdlixTkAuto = true;
+                    var last = '';
+                    setInterval(function () {
+                        var play = document.querySelector('button.group.cursor-pointer.z-10');
+                        if (play) play.click();
+                        document.querySelectorAll('button').forEach(function (b) {
+                            var t = (b.innerText || '').trim();
+                            if (!b.disabled && /^(skip ad|lewati iklan)/i.test(t)) b.click();
+                        });
+                        var now = state();
+                        if (now !== last) {
+                            last = now;
+                            new Image().src = location.origin + '/__cs_state.png?' + Date.now();
+                        }
+                    }, 1000);
+                }
+                return state();
+            })();
+        """
 
         // Runs on every request the WebView makes.
         // - The site's Turnstile widget only renders once its container is wider than 0 (later size
