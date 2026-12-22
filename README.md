@@ -91,7 +91,7 @@ Plugin ini mengambil katalog (beranda, pencarian, detail, season, episode) dari 
 
 | Plugin | Situs | Status | Catatan |
 |---|---|---|---|
-| <img src="https://www.google.com/s2/favicons?domain=catflix.mov&sz=16" width="16" height="16"> Catflix | catflix.mov | Belum dicek di HP | Lewat WebView tersembunyi; HLS server default (zcdn). Subtitle dari OpenSubtitles. |
+| <img src="https://www.google.com/s2/favicons?domain=catflix.mov&sz=16" width="16" height="16"> Catflix | catflix.mov | Jalan (2026-12-22) | Lewat WebView tersembunyi untuk cap pass; HLS langsung dari source API, stream rusak/umpan disaring dulu. Subtitle dari OpenSubtitles. |
 | <img src="https://www.google.com/s2/favicons?domain=cinejoy.pk&sz=16" width="16" height="16"> Cinejoy | cinejoy.pk | Jalan (2026-12-21) | Lewat WebView tersembunyi; server default (Light), HLS sampai 1080p. Subtitle dari OpenSubtitles. |
 | <img src="https://www.google.com/s2/favicons?domain=cinezo.st&sz=16" width="16" height="16"> Cinezo | cinezo.st | Jalan (2026-11-24) | Satu link per server yang aktif untuk judul itu (Jennifer 4K, Zendaya, Sadie (Hindi), ...). 4K untuk film baru. |
 | <img src="https://www.google.com/s2/favicons?domain=arrowtv.net&sz=16" width="16" height="16"> ArrowTV | arrowtv.net | Jalan (2026-11-24) | Server default Cinezo; 4K untuk film baru (pilih di menu Tracks pemutar). |
