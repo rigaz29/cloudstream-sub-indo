@@ -21,6 +21,8 @@ import com.lagradost.cloudstream3.utils.SubtitleHelper
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -28,6 +30,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.net.URL
 import java.net.URLEncoder
 
 /**
@@ -41,8 +44,10 @@ import java.net.URLEncoder
  * the site's source API (edge.catflix.mov), whose sources return plain HLS masters on
  * edge.cinecat.eu. Their segments live on north.chandlerjaramillojxcs.workers.dev and are
  * refused unless Origin/Referer identify catflix.mov, so the link carries those headers plus
- * the captured WebView User-Agent. The site's own zcdn /play/ player is encrypted with a WASM
- * segment decoder and is not used here. Subtitles come from the OpenSubtitles Stremio addon.
+ * the captured WebView User-Agent. The source API sometimes returns expired URLs or decoy
+ * playlists, so each candidate is probed (playlist plus first media bytes) before being emitted.
+ * The site's own zcdn /play/ player is encrypted with a WASM segment decoder and is not used
+ * here. Subtitles come from the OpenSubtitles Stremio addon.
  */
 class Catflix(private val appContext: Context) : TmdbProvider() {
     override var name = "Catflix"
@@ -91,8 +96,10 @@ class Catflix(private val appContext: Context) : TmdbProvider() {
             "Origin" to mainUrl,
             "Referer" to "$mainUrl/",
         )
+        val playable = validateStreams(streams, linkHeaders)
+        Log.d(TAG, "playable: ${playable.size}/${streams.size}")
         val emitted = mutableSetOf<String>()
-        streams.forEach { stream ->
+        playable.forEach { stream ->
             if (!emitted.add(stream.url)) return@forEach
             val sourceLabel = stream.source.replaceFirstChar { it.uppercase() }
             val linkName = listOfNotNull(sourceLabel, stream.label)
@@ -290,35 +297,131 @@ class Catflix(private val appContext: Context) : TmdbProvider() {
                 append("&type=movie")
             }
         }
-        val streams = mutableListOf<ApiStream>()
-        for (source in sourceNames) {
-            try {
-                val resp = app.get(
-                    "$SOURCES_API/sources/${URLEncoder.encode(source, "UTF-8")}?$query",
-                    headers = headers
-                )
-                if (!resp.isSuccessful) {
-                    Log.d(TAG, "source $source: HTTP ${resp.code}")
-                    continue
-                }
-                val arr = runCatching { JSONObject(resp.text).optJSONArray("streams") }.getOrNull()
-                var added = 0
-                if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.optJSONObject(i) ?: continue
-                        if (!obj.optString("kind").equals("hls", ignoreCase = true)) continue
-                        val url = obj.optString("url").trim().takeIf { it.startsWith("http") } ?: continue
-                        val label = obj.optString("label").trim().takeIf { it.isNotBlank() }
-                        streams += ApiStream(source, url, label)
-                        added++
+        val streams = coroutineScope {
+            sourceNames.map { source ->
+                async {
+                    val found = mutableListOf<ApiStream>()
+                    try {
+                        val resp = app.get(
+                            "$SOURCES_API/sources/${URLEncoder.encode(source, "UTF-8")}?$query",
+                            headers = headers
+                        )
+                        if (!resp.isSuccessful) {
+                            Log.d(TAG, "source $source: HTTP ${resp.code}")
+                            return@async found
+                        }
+                        val arr = runCatching { JSONObject(resp.text).optJSONArray("streams") }.getOrNull()
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                val obj = arr.optJSONObject(i) ?: continue
+                                if (!obj.optString("kind").equals("hls", ignoreCase = true)) continue
+                                val url = obj.optString("url").trim().takeIf { it.startsWith("http") } ?: continue
+                                val label = obj.optString("label").trim().takeIf { it.isNotBlank() }
+                                found += ApiStream(source, url, label)
+                            }
+                        }
+                        Log.d(TAG, "source $source: ${found.size} streams")
+                    } catch (e: Exception) {
+                        Log.d(TAG, "source $source failed: $e")
                     }
+                    found
                 }
-                Log.d(TAG, "source $source: $added streams")
-            } catch (e: Exception) {
-                Log.d(TAG, "source $source failed: $e")
-            }
+            }.awaitAll().flatten()
         }
         return streams
+    }
+
+    /**
+     * Drops streams whose playlist or first media bytes are unusable. Some source entries come
+     * back expired (HTTP 404) or as a decoy playlist pointing at TikTok images instead of video.
+     */
+    private suspend fun validateStreams(streams: List<ApiStream>, headers: Map<String, String>): List<ApiStream> {
+        return coroutineScope {
+            streams.map { stream ->
+                async {
+                    val ok = isPlayable(stream.url, headers)
+                    Log.d(TAG, "check ${stream.source} ${stream.label.orEmpty()}: ${if (ok) "ok" else "skip"}")
+                    if (ok) stream else null
+                }
+            }.awaitAll().filterNotNull()
+        }
+    }
+
+    private suspend fun isPlayable(url: String, headers: Map<String, String>): Boolean {
+        val playlist = previewText(url, headers) ?: return false
+        if (!playlist.trimStart().startsWith("#EXTM3U")) return false
+        val lines = playlist.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        if (lines.any { it.startsWith("#EXT-X-STREAM-INF") }) {
+            for (variant in lines.filter { !it.startsWith("#") }) {
+                val variantUrl = resolveUrl(url, variant) ?: continue
+                val variantText = previewText(variantUrl, headers) ?: continue
+                if (variantText.contains("#EXTINF") && isFirstSegmentPlayable(variantUrl, variantText, headers)) {
+                    return true
+                }
+            }
+            return false
+        }
+        return lines.any { it.contains("#EXTINF") } && isFirstSegmentPlayable(url, playlist, headers)
+    }
+
+    private suspend fun previewText(url: String, headers: Map<String, String>): String? {
+        return try {
+            val http = app.get(url, headers = headers).okhttpResponse
+            if (!http.isSuccessful) {
+                Log.d(TAG, "check HTTP ${http.code}: ${url.substringAfter("://").take(70)}")
+                http.close()
+                return null
+            }
+            http.use { it.peekBody(PROBE_PLAYLIST_BYTES).string() }
+        } catch (e: Exception) {
+            Log.d(TAG, "check failed: ${url.substringAfter("://").take(60)} ($e)")
+            null
+        }
+    }
+
+    private suspend fun isFirstSegmentPlayable(
+        playlistUrl: String,
+        playlistText: String,
+        headers: Map<String, String>
+    ): Boolean {
+        val first = playlistText.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+            ?: return false
+        val segmentUrl = resolveUrl(playlistUrl, first) ?: return false
+        return try {
+            val http = app.get(segmentUrl, headers = headers + ("Range" to "bytes=0-63")).okhttpResponse
+            if (!http.isSuccessful) {
+                http.close()
+                return false
+            }
+            val bytes = http.use { it.peekBody(32).bytes() }
+            isMediaHead(bytes)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isMediaHead(bytes: ByteArray): Boolean {
+        if (bytes.isEmpty()) return false
+        // MPEG-TS packets begin with sync byte 0x47; ID3-prefixed TS is also used.
+        if (bytes[0].toInt() == 0x47) return true
+        if (bytes.size >= 4) {
+            if (bytes[0] == 0x1A.toByte() && bytes[1] == 0x45.toByte() &&
+                bytes[2] == 0xDF.toByte() && bytes[3] == 0xA3.toByte()
+            ) return true
+            if (String(bytes, 0, 4, Charsets.ISO_8859_1) == "ID3") return true
+        }
+        // fMP4 boxes (ftyp/moof/styp/sidx/mdat/free/skip) have their type at byte 4.
+        if (bytes.size >= 8) {
+            val box = String(bytes, 4, 4, Charsets.ISO_8859_1)
+            if (box in FMP4_BOXES) return true
+        }
+        return false
+    }
+
+    private fun resolveUrl(base: String, ref: String): String? {
+        return runCatching { URL(URL(base), ref).toString() }.getOrNull()
     }
 
     private fun qualityOf(label: String?): Int {
@@ -341,6 +444,7 @@ class Catflix(private val appContext: Context) : TmdbProvider() {
         private const val TAG = "Catflix"
         private const val CAP_TIMEOUT_MS = 45_000L
         private const val CAP_POLL_MS = 500L
+        private const val PROBE_PLAYLIST_BYTES = 16_384L
         private const val OPENSUBTITLES_ADDON = "https://opensubtitles-v3.strem.io"
         private const val TMDB_API = "https://api.themoviedb.org/3"
         private const val TMDB_API_KEY = "e6333b32409e02a4a6eba6fb7ff866bb"
@@ -348,6 +452,7 @@ class Catflix(private val appContext: Context) : TmdbProvider() {
         private const val BROWSER_UA =
             "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
         private val SOURCE_NAME = Regex("^[A-Za-z0-9_-]{1,40}$")
+        private val FMP4_BOXES = setOf("ftyp", "moof", "styp", "sidx", "mdat", "free", "skip")
 
         private val BIBLIOGRAPHIC_TO_TERMINOLOGY = mapOf(
             "alb" to "sqi", "arm" to "hye", "baq" to "eus", "bur" to "mya", "chi" to "zho",
