@@ -1,6 +1,10 @@
 package com.indo
 
+import android.os.SystemClock
 import android.util.Log
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -329,6 +333,7 @@ class GfyMultimedx : MainAPI() {
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 settings.mediaPlaybackRequiresUserGesture = false
+                alpha = 0f
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                         // Ads must not take the page elsewhere.
@@ -364,10 +369,52 @@ class GfyMultimedx : MainAPI() {
                 }
             }
             webView = view
+            // Transparently attach so the page has a real viewport and accepts synthetic taps.
+            runCatching {
+                activity.addContentView(view, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            }.onFailure { Log.d(TAG, "hidden view attach failed: $it") }
             view.loadUrl(pageUrl, mapOf("Referer" to "$mainUrl/"))
         }
 
         var lastState = ""
+        var lastChallenge = ""
+        var lastTapAt = 0L
+        var tapAttempt = 0
+        fun tapTurnstile(view: WebView, info: String) {
+            val parts = info.removePrefix("tap|").split(",")
+            if (parts.size < 6) return
+            val left = parts[0].toFloatOrNull() ?: return
+            val top = parts[1].toFloatOrNull() ?: return
+            val innerW = parts[4].toFloatOrNull()?.takeIf { it > 0f } ?: return
+            val innerH = parts[5].toFloatOrNull()?.takeIf { it > 0f } ?: return
+            val viewW = view.width.takeIf { it > 0 } ?: return
+            val viewH = view.height.takeIf { it > 0 } ?: return
+            val offsets = listOf(30f to 32f, 150f to 32f, 22f to 32f, 42f to 28f)
+            val (ox, oy) = offsets[tapAttempt % offsets.size]
+            val x = (left + ox) * viewW / innerW
+            val y = (top + oy) * viewH / innerH
+            val now = SystemClock.uptimeMillis()
+            if (now - lastTapAt < 2200) return
+            lastTapAt = now
+            tapAttempt++
+            val props = MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            }
+            val coords = MotionEvent.PointerCoords().apply {
+                this.x = x
+                this.y = y
+                pressure = 1f
+                size = 1f
+            }
+            val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, 1, arrayOf(props), arrayOf(coords), 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+            val up = MotionEvent.obtain(now, now + 70, MotionEvent.ACTION_UP, 1, arrayOf(props), arrayOf(coords), 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+            view.dispatchTouchEvent(down)
+            view.dispatchTouchEvent(up)
+            down.recycle()
+            up.recycle()
+            Log.d(TAG, "turnstile tap #$tapAttempt at ${x.toInt()},${y.toInt()}")
+        }
         val caught = try {
             withTimeoutOrNull(WINDOW_TIMEOUT_MS) {
                 // Every 1.5 s, unless the source comes first: press the play button when it is
@@ -383,6 +430,21 @@ class GfyMultimedx : MainAPI() {
                                 lastState = state
                                 Log.d(TAG, "page state: $state")
                             }
+                            if (state.startsWith("check")) {
+                                val view = webView
+                                if (view != null && !found.isCompleted) {
+                                    view.evaluateJavascript(CHALLENGE_JS) { rawInfo ->
+                                        val info = runCatching { JSONTokener(rawInfo).nextValue() as? String }.getOrNull() ?: return@evaluateJavascript
+                                        if (info != lastChallenge) {
+                                            lastChallenge = info
+                                            if (info.isNotBlank()) Log.d(TAG, "challenge: ${info.take(160)}")
+                                        }
+                                        if (info.startsWith("tap|")) {
+                                            tapTurnstile(view, info)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -390,6 +452,9 @@ class GfyMultimedx : MainAPI() {
             }
         } finally {
             withContext(Dispatchers.Main) {
+                webView?.let { view ->
+                    (view.parent as? ViewGroup)?.removeView(view)
+                }
                 webView?.stopLoading()
                 webView?.destroy()
                 webView = null
@@ -434,6 +499,22 @@ class GfyMultimedx : MainAPI() {
             // The site's own VAST tag endpoint.
             return !(h == SITE_HOST && path.startsWith("/_ads/"))
         }
+
+        private const val CHALLENGE_JS = """
+            (function () {
+                var modal = document.querySelector('.gfy-playback-check');
+                if (!modal) return '';
+                var res = document.querySelector('.gfy-playback-check__result');
+                var txt = res ? (res.innerText || '').trim() : '';
+                if (!/Selesaikan pemeriksaan/.test(txt)) return 'wait|' + txt.slice(0, 90);
+                var ifr = document.querySelector('.gfy-playback-check__widget iframe');
+                if (!ifr) return 'noiframe';
+                var r = ifr.getBoundingClientRect();
+                if (r.width < 20 || r.height < 20) return 'small|' + Math.round(r.width) + 'x' + Math.round(r.height);
+                var vals = [r.left, r.top, r.width, r.height, window.innerWidth, window.innerHeight];
+                return 'tap|' + vals.map(function (v) { return Math.round(v * 100) / 100; }).join(',');
+            })();
+        """
 
         // The hidden WebView has no layout of its own; give the challenge widget and card real
         // dimensions so Turnstile can render and solve in the background.
