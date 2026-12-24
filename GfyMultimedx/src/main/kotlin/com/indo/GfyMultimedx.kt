@@ -1,18 +1,12 @@
 package com.indo
 
-import android.app.Dialog
-import android.graphics.Color
 import android.util.Log
-import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import java.io.ByteArrayInputStream
-import android.widget.Button
-import android.widget.LinearLayout
-import android.widget.TextView
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
@@ -316,20 +310,19 @@ class GfyMultimedx : MainAPI() {
     }
 
     /**
-     * Shows [pageUrl] in a WebView on screen, presses the site's play button, and waits until the
-     * player has its source: the http(s) src of video#movie-player (direct MP4 or native HLS), or an
-     * .m3u8 request when the page plays through hls.js. The Turnstile check and the ads are left to
-     * the viewer; nothing here touches them. Closing the window cancels.
+     * Loads [pageUrl] in a hidden WebView, presses the site's play button, passes the page's
+     * Turnstile challenge when it solves itself, and waits until the player has its source:
+     * the http(s) src of video#movie-player (direct MP4 or native HLS), or an .m3u8 request
+     * when the page plays through hls.js. Nothing is drawn on screen.
      */
     private suspend fun playThroughSite(pageUrl: String): Caught? {
         val activity = CommonActivity.activity ?: run {
-            Log.d(TAG, "no activity to show the player window")
+            Log.d(TAG, "no activity to host the hidden player")
             return null
         }
         val found = CompletableDeferred<Caught?>()
         var webView: WebView? = null
-        var dialog: Dialog? = null
-        Log.d(TAG, "player window: $pageUrl")
+        Log.d(TAG, "hidden player: $pageUrl")
         withContext(Dispatchers.Main) {
             val blocked = java.util.concurrent.ConcurrentHashMap<String, Int>()
             val view = WebView(activity).apply {
@@ -343,6 +336,11 @@ class GfyMultimedx : MainAPI() {
                         val keep = host == SITE_HOST || isChallengeHost(host)
                         if (!keep) Log.d(TAG, "navigation blocked: $host")
                         return !keep
+                    }
+
+                    override fun onPageFinished(view: WebView, url: String) {
+                        Log.d(TAG, "player page finished: ${url.take(80)}")
+                        view.evaluateJavascript(HIDDEN_CSS_JS, null)
                     }
 
                     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
@@ -366,60 +364,36 @@ class GfyMultimedx : MainAPI() {
                 }
             }
             webView = view
-
-            val hint = TextView(activity).apply {
-                text = "Centang \"Verify you are human\" di halaman ini. Iklan diblokir; video dibuka otomatis di CloudStream."
-                setTextColor(Color.WHITE)
-                textSize = 13f
-            }
-            val close = Button(activity).apply { text = "Tutup" }
-            val bar = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(24, 12, 12, 12)
-                addView(hint, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                addView(close)
-            }
-            val root = LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-                setBackgroundColor(Color.BLACK)
-                addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-                addView(view, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-            }
-            dialog = Dialog(activity, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen).apply {
-                setContentView(root)
-                setOnDismissListener { if (!found.isCompleted) found.complete(null) }
-                close.setOnClickListener { dismiss() }
-                show()
-            }
             view.loadUrl(pageUrl, mapOf("Referer" to "$mainUrl/"))
         }
 
         var lastState = ""
-        val caught = withTimeoutOrNull(WINDOW_TIMEOUT_MS) {
-            // Every 1.5 s, unless the source comes first: press the play button when it is shown
-            // and read the player's state and source.
-            while (withTimeoutOrNull(1500) { found.await() } == null && !found.isCompleted) {
-                withContext(Dispatchers.Main) {
-                    webView?.evaluateJavascript(PLAYER_JS) { raw ->
-                        val state = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull() ?: return@evaluateJavascript
-                        if (state.startsWith("src:") || state.startsWith("pd:")) {
-                            val url = state.substringAfter(':')
-                            if (!found.isCompleted) found.complete(Caught(url, webView?.settings?.userAgentString))
-                        } else if (state != lastState) {
-                            lastState = state
-                            Log.d(TAG, "page state: $state")
+        val caught = try {
+            withTimeoutOrNull(WINDOW_TIMEOUT_MS) {
+                // Every 1.5 s, unless the source comes first: press the play button when it is
+                // shown and read the player's state and source.
+                while (withTimeoutOrNull(1500) { found.await() } == null && !found.isCompleted) {
+                    withContext(Dispatchers.Main) {
+                        webView?.evaluateJavascript(PLAYER_JS) { raw ->
+                            val state = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull() ?: return@evaluateJavascript
+                            if (state.startsWith("src:") || state.startsWith("pd:")) {
+                                val url = state.substringAfter(':')
+                                if (!found.isCompleted) found.complete(Caught(url, webView?.settings?.userAgentString))
+                            } else if (state != lastState) {
+                                lastState = state
+                                Log.d(TAG, "page state: $state")
+                            }
                         }
                     }
                 }
+                found.await()
             }
-            found.await()
-        }
-        withContext(Dispatchers.Main) {
-            webView?.stopLoading()
-            webView?.destroy()
-            webView = null
-            runCatching { dialog?.dismiss() }
-            dialog = null
+        } finally {
+            withContext(Dispatchers.Main) {
+                webView?.stopLoading()
+                webView?.destroy()
+                webView = null
+            }
         }
         if (caught == null) Log.d(TAG, "no source, last page state: $lastState")
         else Log.d(TAG, "source: ${caught.url.substringBefore("?").take(60)}")
@@ -461,6 +435,21 @@ class GfyMultimedx : MainAPI() {
             return !(h == SITE_HOST && path.startsWith("/_ads/"))
         }
 
+        // The hidden WebView has no layout of its own; give the challenge widget and card real
+        // dimensions so Turnstile can render and solve in the background.
+        private const val HIDDEN_CSS_JS = """
+            (function () {
+                if (document.getElementById('__gfyHiddenUi')) return;
+                var st = document.createElement('style');
+                st.id = '__gfyHiddenUi';
+                st.textContent = '.gfy-playback-check{display:block!important;position:fixed!important;inset:0!important;padding:12px!important}'
+                    + '.gfy-playback-check__card{width:360px!important;max-width:none!important;max-height:none!important;margin:0 auto!important}'
+                    + '.gfy-playback-check__widget{display:block!important;width:320px!important;min-height:80px!important;margin:12px auto!important}'
+                    + '.gfy-playback-check__widget iframe{display:block!important;width:300px!important;min-height:65px!important;margin:0 auto!important}';
+                (document.head || document.documentElement).appendChild(st);
+            })();
+        """
+
         // Scrolls the player into view once, presses the site's own play/resume button when it is
         // shown (never while the check window is open), and returns "src:<url>" once the player has
         // an http(s) source, else a short state for the log.
@@ -475,7 +464,12 @@ class GfyMultimedx : MainAPI() {
                 var check = Array.prototype.some.call(document.querySelectorAll('h1, h2, h3, p, div'), function (e) {
                     return e.offsetParent !== null && e.children.length === 0 && /Satu langkah sebelum menonton/.test(e.innerText || '');
                 });
-                if (check) return 'check open';
+                if (check) {
+                    var result = document.querySelector('.gfy-playback-check__result');
+                    var frames = document.querySelectorAll('.gfy-playback-check iframe').length;
+                    var txt = result ? (result.innerText || '').replace(/\s+/g, ' ').slice(0, 110) : '';
+                    return 'check frames=' + frames + ' ' + txt;
+                }
                 var now = Date.now();
                 if (window.__gfyPressedAt && now - window.__gfyPressedAt < 5000) return 'pressed';
                 var button = Array.prototype.find.call(document.querySelectorAll('button'), function (e) {
