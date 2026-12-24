@@ -32,14 +32,14 @@ import org.jsoup.nodes.Element
  * The catalog (home shelves, genres, search) is open. Film and episode pages answer with a redirect
  * to the home page unless the request carries the site as Referer.
  *
- * Playback goes through the site's own player and cannot be automated: each start asks for an
- * interactive Cloudflare Turnstile check ("Verify you are human"), then plays video ads, and only
- * then does the player get its source: a signed MP4 under /_media/local/, an HLS playlist, or (for
- * some titles) a Pixeldrain viewer, pixeldrain.com/d/<id>?embed, in an iframe. So loadLinks shows
- * the film page in a WebView on screen, presses the site's play button, and leaves the check to the
- * viewer. Once the player has its source, the window closes and the same URL is played in
- * CloudStream with the WebView's cookies; a Pixeldrain share is resolved to its video file through
- * Pixeldrain's public filesystem API.
+ * Playback goes through the site's own player: each start asks for a Cloudflare Turnstile check, then
+ * the player gets its source: a signed MP4 under /_media/local/, an HLS playlist, or (for some
+ * titles) a Pixeldrain viewer, pixeldrain.com/d/<id>?embed, in an iframe. So loadLinks loads the
+ * film page in a WebView that is attached transparently (no visible window), presses the site's play
+ * button, lets Turnstile solve itself (and taps its checkbox if it renders as a separate iframe),
+ * and captures the source. The WebView is removed before CloudStream plays the same URL with the
+ * WebView's cookies; a Pixeldrain share is resolved to its video file through Pixeldrain's public
+ * filesystem API.
  *
  * That WebView loads only the site, Cloudflare's check, hls.js, fonts and Pixeldrain; ad networks
  * and the site's VAST tag get an empty answer, and the page cannot navigate elsewhere. Without the
