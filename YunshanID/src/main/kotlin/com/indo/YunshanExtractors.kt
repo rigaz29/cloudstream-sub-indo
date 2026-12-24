@@ -74,7 +74,7 @@ object YunshanExtractors {
             return false
         }
         val meta = runCatching { JSONObject(resp.text) }.getOrNull() ?: return false
-        if (!meta.optString("error").isNullOrBlank()) {
+        if (!meta.isNull("error") && meta.optString("error").isNotBlank()) {
             Log.d(TAG, "streamvault $id: ${meta.optString("error")}")
             return false
         }
