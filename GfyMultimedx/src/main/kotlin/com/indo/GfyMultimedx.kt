@@ -18,6 +18,7 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
@@ -454,13 +455,14 @@ class GfyMultimedx : MainAPI() {
                 found.await()
             }
         } finally {
-            withContext(Dispatchers.Main) {
+            withContext(NonCancellable + Dispatchers.Main) {
                 webView?.let { view ->
                     (view.parent as? ViewGroup)?.removeView(view)
                 }
                 webView?.stopLoading()
                 webView?.destroy()
                 webView = null
+                Log.d(TAG, "hidden player closed")
             }
         }
         if (caught == null) Log.d(TAG, "no source, last page state: $lastState")
@@ -472,8 +474,8 @@ class GfyMultimedx : MainAPI() {
         private const val TAG = "GfyMultimedx"
         private const val HOME = "home"
 
-        // The viewer needs time for the check and the ads (about 35 s in a test).
-        private const val WINDOW_TIMEOUT_MS = 5 * 60 * 1000L
+        // The app cancels loadLinks after 2 minutes, so stop before that and clean up first.
+        private const val WINDOW_TIMEOUT_MS = 90 * 1000L
 
         private val PLAYLIST_URL = Regex("""\.m3u8(\?|$)""")
 
