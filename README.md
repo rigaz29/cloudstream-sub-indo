@@ -68,7 +68,7 @@ Branch `builds` dibangun ulang oleh GitHub Actions setiap ada push ke `main`, da
 | <img src="https://www.google.com/s2/favicons?domain=nimegami.id&sz=16" width="16" height="16"> Nimegami | nimegami.id | Belum dicek ulang | |
 | <img src="https://www.google.com/s2/favicons?domain=otakudesu.blog&sz=16" width="16" height="16"> Otakudesu | otakudesu.blog | Belum dicek ulang | |
 | <img src="https://www.google.com/s2/favicons?domain=x6.sokuja.uk&sz=16" width="16" height="16"> Sokuja | x6.sokuja.uk | Belum dicek ulang | |
-| <img src="https://www.google.com/s2/favicons?domain=yunshanid.site&sz=16" width="16" height="16"> YunshanID | yunshanid.site | Belum dicek ulang | |
+| <img src="https://www.google.com/s2/favicons?domain=yunshanid.site&sz=16" width="16" height="16"> YunshanID | yunshanid.site | Jalan (2026-12-24) | Server Default (StreamVault) diambil lewat API playback; mirror OK.ru, Google Drive, Dailymotion, Rubyvid. |
 
 ### Film dan serial (situs Indonesia)
 
