@@ -1,5 +1,6 @@
 package com.indo
 
+import android.util.Log
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -12,6 +13,7 @@ import org.json.JSONObject
 
 /** Host resolvers for the servers YunshanID embeds. Each returns true when it emitted at least one link. */
 object YunshanExtractors {
+    private const val TAG = "YunshanID"
     private const val UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
 
@@ -30,10 +32,116 @@ object YunshanExtractors {
                 fixed.contains("rubyvid") -> rubyvid(fixed, label, referer, callback)
                 fixed.contains("drive.google.com") -> gdrive(fixed, label, callback)
                 fixed.contains("d.tube") -> dtube(fixed, label, callback)
+                fixed.contains("player.websiteku.site") -> websiteku(fixed, label, referer, callback)
                 else -> loadExtractor(fixed, referer, subtitleCallback, callback)
             }
         } catch (_: Exception) {
             false
+        }
+    }
+
+    /**
+     * StreamVault player used by YunshanID's Default server. The embed page is a SPA that asks
+     * `/api/public/videos/<uuid>/playback` for a JSON document; that response carries the direct
+     * MP4 rendition URLs (or a raw stream / HLS URL) which play without extra cookies. The API
+     * rejects requests whose embed referer is its own domain, so send the YunshanID referer.
+     */
+    private suspend fun websiteku(
+        url: String,
+        label: String,
+        referer: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val id = Regex("""/embed/([A-Za-z0-9_-]+)""").find(url)?.groupValues?.get(1) ?: return false
+        val api = "https://player.websiteku.site/api/public/videos/$id/playback"
+        val origin = referer.trimEnd('/')
+        val apiHeaders = buildMap {
+            put("User-Agent", UA)
+            if (origin.isNotBlank()) {
+                put("Referer", referer)
+                put("X-Embed-Referer", origin)
+            }
+        }
+        val resp = try {
+            val first = app.get(api, headers = apiHeaders)
+            if (first.code == 403) app.get(api, headers = mapOf("User-Agent" to UA)) else first
+        } catch (e: Exception) {
+            Log.d(TAG, "streamvault $id failed: $e")
+            return false
+        }
+        if (!resp.isSuccessful) {
+            Log.d(TAG, "streamvault $id: HTTP ${resp.code}")
+            return false
+        }
+        val meta = runCatching { JSONObject(resp.text) }.getOrNull() ?: return false
+        if (!meta.optString("error").isNullOrBlank()) {
+            Log.d(TAG, "streamvault $id: ${meta.optString("error")}")
+            return false
+        }
+
+        val streamHeaders = buildMap {
+            put("User-Agent", UA)
+            if (referer.isNotBlank()) put("Referer", referer)
+        }
+        val seen = mutableSetOf<String>()
+        var found = false
+
+        suspend fun emit(streamUrl: String, name: String, quality: Int, hls: Boolean) {
+            if (!streamUrl.startsWith("http") || !seen.add(streamUrl)) return
+            callback(
+                newExtractorLink(
+                    "StreamVault",
+                    name,
+                    streamUrl,
+                    type = if (hls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                ) {
+                    this.quality = quality
+                    this.referer = referer
+                    this.headers = streamHeaders
+                }
+            )
+            found = true
+        }
+
+        val hlsUrl = meta.optString("hlsUrl").ifBlank { meta.optString("publicHlsUrl") }
+        meta.optJSONArray("qualities")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val q = arr.optJSONObject(i) ?: continue
+                val streamUrl = q.optString("url").ifBlank { q.optString("publicUrl") }
+                val qLabel = q.optString("label").trim()
+                val name = when {
+                    qLabel.isBlank() -> "StreamVault ${label.trim()}".trim()
+                    qLabel.equals("Raw Direct", ignoreCase = true) -> "StreamVault Direct"
+                    else -> "StreamVault $qLabel"
+                }
+                emit(streamUrl, name, qualityOf(qLabel), hls = false)
+            }
+        }
+        if (!found) {
+            val direct = listOf("directStreamUrl", "publicDirectStreamUrl", "rawUrl", "publicRawUrl")
+                .map { meta.optString(it) }
+                .firstOrNull { it.startsWith("http") }
+            if (!direct.isNullOrBlank()) emit(direct, "StreamVault Direct", Qualities.Unknown.value, hls = false)
+        }
+        if (hlsUrl.startsWith("http")) {
+            emit(hlsUrl, "StreamVault HLS", Qualities.Unknown.value, hls = true)
+        }
+        Log.d(TAG, "streamvault $id: ${seen.size} links, status=${meta.optString("status")}")
+        return found
+    }
+
+    private fun qualityOf(label: String?): Int {
+        val height = label?.trim()?.lowercase()?.removeSuffix("p")?.toIntOrNull()
+            ?: return Qualities.Unknown.value
+        return when {
+            height >= 2160 -> Qualities.P2160.value
+            height >= 1440 -> Qualities.P1440.value
+            height >= 1080 -> Qualities.P1080.value
+            height >= 720 -> Qualities.P720.value
+            height >= 480 -> Qualities.P480.value
+            height >= 360 -> Qualities.P360.value
+            height >= 240 -> Qualities.P240.value
+            else -> Qualities.Unknown.value
         }
     }
 
