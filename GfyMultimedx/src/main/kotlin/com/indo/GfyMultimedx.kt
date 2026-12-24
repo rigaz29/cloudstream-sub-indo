@@ -346,6 +346,9 @@ class GfyMultimedx : MainAPI() {
                     override fun onPageFinished(view: WebView, url: String) {
                         Log.d(TAG, "player page finished: ${url.take(80)}")
                         view.evaluateJavascript(HIDDEN_CSS_JS, null)
+                        view.evaluateJavascript(
+                            "(function(){return 'title=' + document.title + ' ready=' + document.readyState + ' body=' + ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ').slice(0, 120);})()"
+                        ) { raw -> Log.d(TAG, "player page: $raw") }
                     }
 
                     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
@@ -561,7 +564,9 @@ class GfyMultimedx : MainAPI() {
                 var busy = Array.prototype.find.call(document.querySelectorAll('button'), function (e) {
                     return e.offsetParent !== null && /Memuat|Menyiapkan/.test(e.innerText || '');
                 });
-                return busy ? 'busy ' + busy.innerText.trim() : 'waiting';
+                if (busy) return 'busy ' + busy.innerText.trim();
+                return 'waiting title=' + document.title.slice(0, 35) + ' ready=' + document.readyState
+                    + ' buttons=' + document.querySelectorAll('button').length + ' video=' + (video ? '1' : '0');
             })();
         """
     }
