@@ -99,6 +99,12 @@ Plugin ini mengambil katalog (beranda, pencarian, detail, season, episode) dari 
 | <img src="https://www.google.com/s2/favicons?domain=atlantic.bz&sz=16" width="16" height="16"> Atlantic | atlantic.bz | Jalan (2026-11-21) | Situs butuh 3 sampai 30 detik untuk menemukan sumber. |
 | <img src="https://www.google.com/s2/favicons?domain=vivarium.st&sz=16" width="16" height="16"> Vivarium | vivarium.st | Jalan (2026-11-21) | Memakai sumber yang menyajikan HLS biasa (Hyperion, Hermes, Hemera, lalu Tyche, Theia, Eos, Nyx). |
 
+### Video
+
+| Plugin | Situs | Status | Catatan |
+|---|---|---|---|
+| <img src="https://www.google.com/s2/favicons?domain=youtube.com&sz=16" width="16" height="16"> YouTube | youtube.com | Jalan (2026-12-28) | Kiosk Live/Gaming, pencarian, video, channel, playlist, live, dan subtitle lewat NewPipeExtractor. |
+
 ### Dewasa (18+)
 
 | Plugin | Situs | Status | Catatan |
@@ -164,3 +170,4 @@ MIT License. Lihat [LICENSE](LICENSE).
 - [hexated](https://github.com/hexated/cloudstream-extensions-hexated), referensi pembuatan ekstensi
 - [TMDB](https://www.themoviedb.org/) untuk katalog plugin situs berbahasa Inggris
 - [Addon OpenSubtitles untuk Stremio](https://opensubtitles-v3.strem.io/) untuk subtitle
+- [NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor) untuk plugin YouTube
