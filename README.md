@@ -98,6 +98,7 @@ Plugin ini mengambil katalog (beranda, pencarian, detail, season, episode) dari 
 | <img src="https://www.google.com/s2/favicons?domain=spacedom.live&sz=16" width="16" height="16"> Spacedom | spacedom.live | Jalan (2026-11-22) | Beberapa server per judul, sampai 4K. Ada pemeriksaan Cloudflare yang dilewati WebView dengan sendirinya. |
 | <img src="https://www.google.com/s2/favicons?domain=atlantic.bz&sz=16" width="16" height="16"> Atlantic | atlantic.bz | Jalan (2026-11-21) | Situs butuh 3 sampai 30 detik untuk menemukan sumber. |
 | <img src="https://www.google.com/s2/favicons?domain=vivarium.st&sz=16" width="16" height="16"> Vivarium | vivarium.st | Jalan (2026-11-21) | Memakai sumber yang menyajikan HLS biasa (Hyperion, Hermes, Hemera, lalu Tyche, Theia, Eos, Nyx). |
+| <img src="https://www.google.com/s2/favicons?domain=sweetfox.st&sz=16" width="16" height="16"> Sweetfox | sweetfox.st | Belum dicek di HP | Sumber utama Darkmatter lewat JSON punkflix (dengan subtitle); cadangan server Flikhub (Sadie, Berlin, Scarlet). |
 
 ### Video
 
