@@ -1,7 +1,17 @@
 package com.indo
 
+import android.content.Context
 import android.util.Log
+import android.view.ViewGroup
+import android.webkit.ConsoleMessage
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import com.fasterxml.jackson.annotation.JsonProperty
+import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
@@ -14,9 +24,14 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.SubtitleHelper
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 /**
@@ -28,14 +43,18 @@ import org.json.JSONObject
  * /movie/<tmdb>.json or /tv/<tmdb>/<season>/<episode>.json. It carries the HLS master, quality,
  * and subtitle files. punkflix answers only when the player is sent as Referer, and its media and
  * subtitle hosts also need a browser User-Agent with that Origin/Referer. punkflix rate-limits
- * bursts with HTTP 429 (30 minutes), so when it fails loadLinks asks the Cinezo/Flikhub sources
- * behind SweetFox's backup players (proxy1.flikhub.net ...&sources=<name>). Those streams go
- * through the same proxy and need the Cinezo player's Origin/Referer as well.
+ * bursts with HTTP 429 (30 minutes) and does not carry every title, so when it fails loadLinks
+ * opens SweetFox's backup embed players (Vidora, VidUp, VidLink) in a hidden WebView and takes the
+ * first playlist they request. Their CDNs accept the manifest, segments and keys only with the
+ * embed site as Referer, so that header travels on the link.
  *
- * Subtitles from the source are used when present; otherwise they come from the OpenSubtitles
- * Stremio addon by IMDb id, like the other TMDB plugins here.
+ * Flikhub's Cinezo sources (proxy1.flikhub.net ...&sources=<name>) are the last resort; those
+ * streams go through the proxy and need the Cinezo player's Origin/Referer as well.
+ *
+ * Subtitles from the punkflix source are used when present; otherwise they come from the
+ * OpenSubtitles Stremio addon by IMDb id, like the other TMDB plugins here.
  */
-class Sweetfox : TmdbProvider() {
+class Sweetfox(private val appContext: Context) : TmdbProvider() {
     override var name = "Sweetfox"
     override var mainUrl = "https://sweetfox.st"
     override var lang = "en"
@@ -44,6 +63,22 @@ class Sweetfox : TmdbProvider() {
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
     private class Stream(val url: String, val quality: Int, val subtitles: List<Pair<String, String>> = emptyList())
+
+    private class FlikhubStream(val label: String, val url: String, val quality: Int)
+
+    private class Caught(val url: String)
+
+    private class EmbedStream(val name: String, val url: String, val referer: String)
+
+    private class Embed(val name: String, val host: String, val query: String) {
+        val referer = "https://$host/"
+        fun pageUrl(id: Int, season: Int?, episode: Int?): String =
+            if (season != null && episode != null) {
+                "https://$host/tv/$id/$season/$episode?$query"
+            } else {
+                "https://$host/movie/$id?$query"
+            }
+    }
 
     override suspend fun loadLinks(
         data: String,
@@ -77,6 +112,33 @@ class Sweetfox : TmdbProvider() {
             return true
         }
 
+        val embed = try {
+            catchEmbedStream(id, season, episode)
+        } catch (e: Exception) {
+            Log.d(TAG, "embed fallback failed: $e")
+            null
+        }
+        if (embed != null) {
+            val type = if (embed.url.substringBefore("?").endsWith(".mpd", true)) {
+                ExtractorLinkType.DASH
+            } else {
+                ExtractorLinkType.M3U8
+            }
+            callback(
+                newExtractorLink(name, "$name ${embed.name}", embed.url, type = type) {
+                    this.referer = embed.referer
+                    this.headers = mutableMapOf(
+                        "User-Agent" to BROWSER_UA,
+                        "Referer" to embed.referer,
+                    )
+                    this.quality = Qualities.Unknown.value
+                }
+            )
+            addSubtitles(link, subtitleCallback)
+            Log.d(TAG, "links: 1 (${embed.name})")
+            return true
+        }
+
         val fallback = try {
             fetchFlikhub(id, season, episode)
         } catch (e: Exception) {
@@ -96,8 +158,6 @@ class Sweetfox : TmdbProvider() {
         Log.d(TAG, "links: ${fallback.size} (flikhub)")
         return fallback.isNotEmpty()
     }
-
-    private class FlikhubStream(val label: String, val url: String, val quality: Int)
 
     private suspend fun fetchPunkflix(id: Int, season: Int?, episode: Int?): Stream? {
         val path = if (season != null && episode != null) "tv/$id/$season/$episode" else "movie/$id"
@@ -121,6 +181,109 @@ class Sweetfox : TmdbProvider() {
             }
         }
         return Stream(url, quality, subtitles)
+    }
+
+    /** Opens SweetFox's backup embed players one by one and takes the first manifest they load. */
+    private suspend fun catchEmbedStream(id: Int, season: Int?, episode: Int?): EmbedStream? {
+        for (embed in EMBEDS) {
+            val pageUrl = embed.pageUrl(id, season, episode)
+            val caught = try {
+                catchManifest(pageUrl, embed.name, embed.host)
+            } catch (e: Exception) {
+                Log.d(TAG, "${embed.name} webview failed: $e")
+                null
+            }
+            if (caught != null) {
+                Log.d(TAG, "${embed.name} stream: ${caught.url.substringAfter("://").take(70)}")
+                return EmbedStream(embed.name, caught.url, embed.referer)
+            }
+        }
+        return null
+    }
+
+    private suspend fun catchManifest(pageUrl: String, name: String, host: String): Caught? {
+        val found = CompletableDeferred<Caught>()
+        var webView: WebView? = null
+        var consoleErrors = 0
+        Log.d(TAG, "$name webview start: $pageUrl")
+        withContext(Dispatchers.Main) {
+            val view = WebView(appContext).apply {
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.mediaPlaybackRequiresUserGesture = false
+                settings.userAgentString = BROWSER_UA
+                alpha = 0f
+                webChromeClient = object : WebChromeClient() {
+                    override fun onConsoleMessage(message: ConsoleMessage): Boolean {
+                        if (message.messageLevel() == ConsoleMessage.MessageLevel.ERROR && consoleErrors++ < 8) {
+                            Log.d(TAG, "$name console: ${message.message().take(120)}")
+                        }
+                        return true
+                    }
+                }
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                        val h = request.url.host.orEmpty()
+                        val keep = h == host || h.endsWith(".$host") ||
+                            h == "challenges.cloudflare.com" || h.endsWith(".challenges.cloudflare.com")
+                        if (!keep) Log.d(TAG, "$name navigation blocked: $h")
+                        return !keep
+                    }
+
+                    override fun onPageFinished(view: WebView, url: String) {
+                        Log.d(TAG, "$name page finished: ${url.take(70)} title=${view.title.orEmpty().take(40)}")
+                    }
+
+                    override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                        if (request.isForMainFrame) {
+                            Log.d(TAG, "$name load error: ${error.errorCode} ${error.description}")
+                        }
+                    }
+
+                    override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                        val url = request.url.toString()
+                        if (!found.isCompleted && MANIFEST_URL.containsMatchIn(url)) {
+                            found.complete(Caught(url))
+                        }
+                        return null
+                    }
+                }
+            }
+            webView = view
+            // Attach transparently so the player has a real viewport and autoplays like in a browser.
+            runCatching {
+                CommonActivity.activity?.addContentView(
+                    view,
+                    ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                )
+            }.onFailure { Log.d(TAG, "$name attach failed: $it") }
+            view.loadUrl(pageUrl)
+        }
+        val caught = try {
+            withTimeoutOrNull(EMBED_TIMEOUT_MS) { found.await() }.also { result ->
+                if (result == null) {
+                    val state = withContext(Dispatchers.Main) {
+                        val deferred = CompletableDeferred<String>()
+                        val current = webView
+                        if (current == null) {
+                            deferred.complete("closed")
+                        } else {
+                            current.evaluateJavascript(STATE_JS) { raw -> deferred.complete(raw) }
+                        }
+                        withTimeoutOrNull(1000) { deferred.await() } ?: ""
+                    }
+                    Log.d(TAG, "$name timeout, page state: ${state.take(140)}")
+                }
+            }
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main) {
+                webView?.let { view -> (view.parent as? ViewGroup)?.removeView(view) }
+                webView?.stopLoading()
+                webView?.destroy()
+                webView = null
+            }
+        }
+        return caught
     }
 
     /** Asks Flikhub's proxy-backed sources in parallel, keeping only playlists that answer. */
@@ -293,6 +456,21 @@ class Sweetfox : TmdbProvider() {
         private const val OPENSUBTITLES_ADDON = "https://opensubtitles-v3.strem.io"
         private const val BROWSER_UA =
             "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+
+        private const val EMBED_TIMEOUT_MS = 18_000L
+        private val MANIFEST_URL = Regex("""\.(m3u8|mpd)(\?|$)""")
+
+        private const val STATE_JS = """
+            (function () {
+                return 'title=' + document.title + ' text=' + ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 100);
+            })();
+        """
+
+        private val EMBEDS = listOf(
+            Embed("Vidora", "vidora.ac", "autoplay=true"),
+            Embed("VidUp", "vidup.to", "autoPlay=true"),
+            Embed("VidLink", "vidlink.pro", "autoplay=true"),
+        )
 
         // backup players SweetFox lists after VidQueen; Flikhub serves them behind its proxy
         private val FALLBACK_SOURCES = listOf("sadie", "berlin", "scarlet")

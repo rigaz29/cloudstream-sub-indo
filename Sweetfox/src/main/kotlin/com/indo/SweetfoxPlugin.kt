@@ -1,11 +1,12 @@
 package com.indo
 
-import com.lagradost.cloudstream3.plugins.BasePlugin
+import android.content.Context
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
+import com.lagradost.cloudstream3.plugins.Plugin
 
 @CloudstreamPlugin
-class SweetfoxPlugin : BasePlugin() {
-    override fun load() {
-        registerMainAPI(Sweetfox())
+class SweetfoxPlugin : Plugin() {
+    override fun load(context: Context) {
+        registerMainAPI(Sweetfox(context.applicationContext))
     }
 }
